@@ -336,8 +336,23 @@
     let historyScores = [];
     let recentRows = [];
     let classNames = ["DoS", "Normal", "Probe", "R2L", "U2R"];
+    let staticMode = false;
+    let staticPackets = [];
+    let staticAttackPackets = [];
+    let staticCursor = 0;
+    let staticAttackCursor = 0;
+    let staticCounter = 0;
+    let staticStats = { total: 0, normal: 0, threats: 0, by_class: {} };
 
     const el = (id) => document.getElementById(id);
+
+    function resetStaticStats() {
+      staticCursor = 0;
+      staticAttackCursor = 0;
+      staticCounter = 0;
+      staticStats = { total: 0, normal: 0, threats: 0, by_class: {} };
+      for (const c of classNames) staticStats.by_class[c] = 0;
+    }
 
     function playWarningBeep() {
       if (!soundEnabled) return;
@@ -357,12 +372,28 @@
     }
 
     async function loadInfo() {
-      const res = await fetch("/api/info");
-      const info = await res.json();
+      let info = null;
+      try {
+        const res = await fetch("/api/info");
+        if (res.ok) {
+          info = await res.json();
+        }
+      } catch (_) {}
+
+      if (!info) {
+        const res = await fetch("/sample_stream.json");
+        const bundle = await res.json();
+        staticMode = true;
+        info = bundle.info;
+        staticPackets = bundle.packets || [];
+        staticAttackPackets = staticPackets.filter(p => p.danger);
+      }
+
       classNames = info.class_names;
+      resetStaticStats();
       el("modelMeta").textContent =
         `Model: ${info.model_name.toUpperCase()} | Device: ${info.device.toUpperCase()} | Checkpoint: ${info.checkpoint} | Pool: ${info.total_test_packets.toLocaleString()} packets`;
-      renderClassBars({ Normal: 0, DoS: 0, Probe: 0, R2L: 0, U2R: 0 }, 0);
+      renderClassBars(staticStats.by_class, 0);
     }
 
     function updateBanner(ev) {
@@ -459,10 +490,35 @@
       `).join("");
     }
 
+    function nextStaticPacket(mode = "stream") {
+      const pool = (mode === "attack" && staticAttackPackets.length > 0) ? staticAttackPackets : staticPackets;
+      const idx = (mode === "attack" && staticAttackPackets.length > 0)
+        ? (staticAttackCursor++ % pool.length)
+        : (staticCursor++ % pool.length);
+      const src = pool[idx];
+      staticCounter += 1;
+      const now = new Date();
+      const ts = now.toTimeString().slice(0, 8) + "." + String(now.getMilliseconds()).padStart(3, "0");
+      const ev = { ...src, id: staticCounter, timestamp: ts };
+      staticStats.total += 1;
+      if (ev.danger) staticStats.threats += 1;
+      else staticStats.normal += 1;
+      staticStats.by_class[ev.predicted_class] = (staticStats.by_class[ev.predicted_class] || 0) + 1;
+      return {
+        events: [ev],
+        stats: { ...staticStats, by_class: { ...staticStats.by_class } }
+      };
+    }
+
     async function fetchNext(mode = "stream") {
       try {
-        const res = await fetch(`/api/next?batch=1&mode=${mode}`);
-        const data = await res.json();
+        let data;
+        if (staticMode) {
+          data = nextStaticPacket(mode);
+        } else {
+          const res = await fetch(`/api/next?batch=1&mode=${mode}`);
+          data = await res.json();
+        }
         for (const ev of data.events) {
           historyScores.push(ev.threat_score);
           if (historyScores.length > 60) historyScores.shift();
@@ -518,7 +574,11 @@
     });
 
     el("resetBtn").addEventListener("click", async () => {
-      await fetch("/api/reset", { method: "POST" });
+      if (staticMode) {
+        resetStaticStats();
+      } else {
+        await fetch("/api/reset", { method: "POST" });
+      }
       historyScores = [];
       recentRows = [];
       el("kpiTotal").textContent = "0";
